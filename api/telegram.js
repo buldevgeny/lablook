@@ -161,6 +161,18 @@ async function onClientMessage(msg) {
   await send(chatId, 'Передала мастеру, ответим здесь же. А записаться можно через меню: /start');
 }
 
+async function onNonText(msg) {
+  const chatId = msg.chat.id;
+  if (msg.contact && msg.contact.phone_number) {
+    await send(chatId, 'Номер получила. Теперь напишите текстом: имя и удобные дату и время.');
+    return;
+  }
+  await send(
+    chatId,
+    'Напишите, пожалуйста, текстом: имя, телефон и удобные дата и время.\nНапример: «Анна, +7 900 000-00-00, суббота после 12».'
+  );
+}
+
 async function onOwnerMessage(msg) {
   const replied = msg.reply_to_message && msg.reply_to_message.text;
   const m = replied && /ID: (\d+)/.exec(replied);
@@ -194,6 +206,8 @@ module.exports = async (req, res) => {
         await showMenu(msg.chat.id);
       } else if (msg.text) {
         await onClientMessage(msg);
+      } else {
+        await onNonText(msg);
       }
     }
   } catch (e) {
