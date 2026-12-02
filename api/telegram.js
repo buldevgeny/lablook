@@ -3,6 +3,7 @@
 //   TELEGRAM_BOT_TOKEN  token from @BotFather
 //   OWNER_CHAT_ID       numeric Telegram id of the person who receives leads
 //   WEBHOOK_SECRET      random string, same value as secret_token in setWebhook
+//   LEADS_SHEET_URL     Google Apps Script web app URL that appends a lead row
 
 const SERVICES = [
   { id: 'cl', name: 'Классическое наращивание', price: '3 500 ₽' },
@@ -18,6 +19,7 @@ const SERVICES = [
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const OWNER = String(process.env.OWNER_CHAT_ID || '');
 const SECRET = process.env.WEBHOOK_SECRET || '';
+const SHEET_URL = process.env.LEADS_SHEET_URL || '';
 
 const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
@@ -45,6 +47,48 @@ function who(user) {
   const name = [user.first_name, user.last_name].filter(Boolean).join(' ') || 'Без имени';
   const nick = user.username ? ` (@${user.username})` : '';
   return `${name}${nick}`;
+}
+
+function nowMoscow() {
+  // "02.12.2026 20:15" in Europe/Moscow, independent of the server timezone.
+  const parts = new Intl.DateTimeFormat('ru-RU', {
+    timeZone: 'Europe/Moscow',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).formatToParts(new Date());
+  const p = Object.fromEntries(parts.map((x) => [x.type, x.value]));
+  return `${p.day}.${p.month}.${p.year} ${p.hour}:${p.minute}`;
+}
+
+function findPhone(text) {
+  const s = String(text);
+  // Full number with country code, then a bare 10-digit number without prefix.
+  const full = s.match(/(?:\+7|8)[\s\-()]*\d{3}[\s\-()]*\d{3}[\s\-()]*\d{2}[\s\-()]*\d{2}/);
+  if (full) return full[0].trim();
+  const bare = s.match(/\b\d{3}[\s\-()]*\d{3}[\s\-()]*\d{2}[\s\-()]*\d{2}\b/);
+  return bare ? bare[0].trim() : '';
+}
+
+async function saveLead(row) {
+  if (!SHEET_URL) {
+    console.warn('LEADS_SHEET_URL is not set, lead saved only in Telegram');
+    return 'no-sheet';
+  }
+  try {
+    const r = await fetch(SHEET_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ row }),
+    });
+    if (!r.ok) throw new Error(`status ${r.status}`);
+    return 'ok';
+  } catch (e) {
+    console.error('sheet error', e && e.message);
+    return 'error';
+  }
 }
 
 async function showMenu(chatId) {
@@ -76,9 +120,34 @@ async function onClientMessage(msg) {
 
   if (picked) {
     const svc = SERVICES.find((s) => s.name === picked[1]);
+    const phone = findPhone(text);
+
+    // Without a phone the lead is useless: ask to resend in the same reply thread.
+    if (!phone) {
+      await send(
+        chatId,
+        'Не вижу телефона в сообщении. Ответьте на это сообщение ещё раз и укажите номер, например:\n«Анна, +7 900 000-00-00, суббота после 12»'
+      );
+      return;
+    }
+
+    const saved = await saveLead([
+      nowMoscow(),
+      who(msg.from),
+      phone,
+      svc ? svc.name : picked[1],
+      svc ? svc.price : '',
+      text,
+      msg.from.username ? `@${msg.from.username}` : '',
+      String(chatId),
+    ]);
+
+    const sheetNote =
+      saved === 'ok' ? 'Запись в таблицу: добавлена.' : 'ВНИМАНИЕ: в таблицу не записалось, заявка только здесь.';
+
     await send(
       OWNER,
-      `<b>Новая заявка</b>\nКлиентка: ${esc(who(msg.from))}\nУслуга: ${esc(picked[1])}${svc ? ` (${esc(svc.price)})` : ''}\nСообщение: ${esc(text)}\n\nID: ${chatId}\n<i>Ответьте на это сообщение, и ответ уйдёт клиентке.</i>`
+      `<b>Новая заявка</b>\nКлиентка: ${esc(who(msg.from))}\nТелефон: ${esc(phone)}\nУслуга: ${esc(svc ? svc.name : picked[1])}${svc ? ` (${esc(svc.price)})` : ''}\nПожелания: ${esc(text)}\nВремя заявки: ${esc(nowMoscow())}\n\nID: ${chatId}\n<i>${sheetNote}</i>\n<i>Ответьте на это сообщение, и ответ уйдёт клиентке.</i>`
     );
     await send(chatId, 'Заявка передана мастеру. Екатерина свяжется с вами и подтвердит время. Спасибо!');
     return;
