@@ -75,7 +75,7 @@ function findPhone(text) {
 async function saveLead(row) {
   if (!SHEET_URL) {
     console.warn('LEADS_SHEET_URL is not set, lead saved only in Telegram');
-    return 'no-sheet';
+    return { status: 'no-sheet', row: null };
   }
   try {
     const r = await fetch(SHEET_URL, {
@@ -84,10 +84,11 @@ async function saveLead(row) {
       body: JSON.stringify({ row }),
     });
     if (!r.ok) throw new Error(`status ${r.status}`);
-    return 'ok';
+    const body = await r.json().catch(() => ({}));
+    return { status: 'ok', row: body.row || null };
   } catch (e) {
     console.error('sheet error', e && e.message);
-    return 'error';
+    return { status: 'error', row: null };
   }
 }
 
@@ -143,7 +144,9 @@ async function onClientMessage(msg) {
     ]);
 
     const sheetNote =
-      saved === 'ok' ? 'Запись в таблицу: добавлена.' : 'ВНИМАНИЕ: в таблицу не записалось, заявка только здесь.';
+      saved.status === 'ok'
+        ? `Запись в таблицу: строка ${saved.row || '—'}.`
+        : 'ВНИМАНИЕ: в таблицу не записалось, заявка только здесь.';
 
     await send(
       OWNER,
@@ -159,6 +162,18 @@ async function onClientMessage(msg) {
     `<b>Вопрос от клиентки</b>\n${esc(who(msg.from))}\n\n${esc(text)}\n\nID: ${chatId}\n<i>Ответьте на это сообщение, и ответ уйдёт клиентке.</i>`
   );
   await send(chatId, 'Передала мастеру, ответим здесь же. А записаться можно через меню: /start');
+}
+
+async function onNonText(msg) {
+  const chatId = msg.chat.id;
+  if (msg.contact && msg.contact.phone_number) {
+    await send(chatId, 'Номер получила. Теперь напишите текстом: имя и удобные дату и время.');
+    return;
+  }
+  await send(
+    chatId,
+    'Напишите, пожалуйста, текстом: имя, телефон и удобные дата и время.\nНапример: «Анна, +7 900 000-00-00, суббота после 12».'
+  );
 }
 
 async function onOwnerMessage(msg) {
@@ -194,6 +209,8 @@ module.exports = async (req, res) => {
         await showMenu(msg.chat.id);
       } else if (msg.text) {
         await onClientMessage(msg);
+      } else {
+        await onNonText(msg);
       }
     }
   } catch (e) {
