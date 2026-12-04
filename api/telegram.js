@@ -667,6 +667,31 @@ async function onCallback(cb) {
   );
 }
 
+// ---- client's answer to the visit reminder ("да" / "не смогу") ----
+const REMINDER_CONFIRM =
+  /^(да|да приду|да буду|да конечно|приду|буду|подтверждаю|все в силе|ок|окей|окэй|хорошо|супер|\+|👍|🤍)$/;
+const REMINDER_CONFIRM_START = /^подтверждаю(?:\s|$)/;
+const REMINDER_CANCEL_START =
+  /^(нет|не приду|не смогу|не получится|не приеду|отмена|отменяю|отменить|перенести|перенесите|перенос|планы изменились)(?:\s|$)/;
+
+function detectReminderAnswer(text) {
+  const raw = String(text || '').trim();
+  if (!raw || raw.length > 60) return '';
+  if (/\?\s*$/.test(raw)) return ''; // a question is not an answer
+  const t = raw
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/[.,!;:…"«»()\-\u2013\u2014]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!t) return '';
+  if (REMINDER_CONFIRM.test(t) || (t.length <= 30 && REMINDER_CONFIRM_START.test(t))) {
+    return 'confirm';
+  }
+  if (t.length <= 25 && REMINDER_CANCEL_START.test(t)) return 'cancel';
+  return '';
+}
+
 async function onClientMessage(msg) {
   const chatId = msg.chat.id;
   const text = (msg.text || '').trim();
@@ -687,6 +712,21 @@ async function onClientMessage(msg) {
   const picked = replied && /^Вы выбрали: (.+?) \(/.exec(replied);
   if (picked && !session.service) {
     session.service = picked[1];
+  }
+
+  // 0) The client answers the reminder ("да" / "нет") — record it before any AI talk.
+  //    A sheet lookup guards the text: without an upcoming visit the dialog goes on normally.
+  const reminderAnswer = String(chatId) === OWNER ? '' : detectReminderAnswer(text);
+  if (reminderAnswer) {
+    const res = await sheetCall({
+      action: 'client_reply',
+      chatId: String(chatId),
+      response: reminderAnswer,
+    });
+    if (res && res.ok) {
+      await onVisitAnswer(chatId, msg, res, reminderAnswer);
+      return;
+    }
   }
 
   // 1) Try AI assistant if API key is configured
@@ -784,6 +824,28 @@ async function onClientMessage(msg) {
     chatId,
     'Я передала ваше сообщение мастеру Екатерине — она скоро ответит вам прямо здесь 🤍\n\nА пока, если хотите, можете присмотреть услугу или подобрать объём кнопками ниже:',
     { reply_markup: servicesKeyboard() }
+  );
+}
+
+async function onVisitAnswer(chatId, msg, res, answer) {
+  const when = [res.date, res.time].filter(Boolean).join(' ');
+  const svc = res.service ? ` — <b>${esc(res.service)}</b>` : '';
+  const whenText = when ? `<b>${esc(when)}</b>` : 'завтра';
+
+  if (answer === 'cancel') {
+    await notify(
+      `<b>Клиентка отменила визит</b>\nКлиентка: ${esc(res.client || who(msg.from))}\nТелефон: ${esc(res.phone || '—')}\nВизит: ${esc(when || '—')}${svc}\nID: ${chatId}\n<i>Статус в таблице: отмена (строка ${res.row}). Ответьте на это сообщение, и ответ уйдёт клиентке.</i>`
+    );
+    await send(
+      chatId,
+      `Поняла, запись на ${whenText} отменила.\n\nПередала Екатерине — она свяжется с вами, чтобы подобрать новое удобное время 🤍`
+    );
+    return;
+  }
+
+  await send(
+    chatId,
+    `Спасибо! Визит подтверждён: ${whenText}${svc}. Ждём вас 🤍\n\nЕсли планы изменятся — просто ответьте «нет».`
   );
 }
 
@@ -939,9 +1001,17 @@ module.exports = async (req, res) => {
         // and with nothing due the call is a no-op.
         const res = await sheetCall({ action: 'reminders' });
         if (res && res.ok) {
+          const skipped = Array.isArray(res.skipped) ? res.skipped : [];
+          const list = skipped.length
+            ? '\n\n<b>Пропущены:</b>\n' +
+              skipped
+                .slice(-8)
+                .map((x) => `• строка ${esc(x.row)}${x.client ? ` (${esc(x.client)})` : ''} — ${esc(x.reason)}`)
+                .join('\n')
+            : '';
           await send(
             chatId,
-            `✅ Напоминания отправлены: <b>${res.sent}</b>.\n<i>Отправляются клиенткам, у которых визит завтра и напоминание ещё не уходило. Ваш chat id: <code>${chatId}</code></i>`
+            `✅ Напоминания отправлены: <b>${res.sent}</b>.${list}\n\n<i>Уходят клиенткам, у которых визит завтра и напоминание ещё не уходило. Ваш chat id: <code>${chatId}</code></i>`
           );
         } else {
           await send(
