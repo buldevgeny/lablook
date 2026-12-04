@@ -386,36 +386,47 @@ async function onCallback(cb) {
     return;
   }
 
-  if (data.startsWith('quiz:')) {
-    const kind = data.split(':')[1];
-    let rec = SERVICES[0];
-    let text = '';
-    if (kind === 'nat') {
-      rec = SERVICES[1];
-      text = 'Для естественного, но заметного взгляда лучше всего подходит <b>Классика (3 500 ₽)</b> или <b>1.5D (3 800 ₽)</b> — реснички выглядят как свои, только гуще и без туши.';
-    } else if (kind === 'mid') {
-      rec = SERVICES[2];
-      text = 'Самый любимый объём наших клиенток — <b>2D (4 000 ₽)</b>. Взгляд становится выразительным, но ресницы остаются лёгкими и мягкими.';
-    } else if (kind === 'max') {
-      rec = SERVICES[4];
-      text = 'Для яркого, пушистого эффекта рекомендуем <b>2.5D (4 500 ₽)</b> или <b>3D (5 000 ₽)</b>. Точный изгиб (лисий, кукольный, лучики) Екатерина подберёт перед процедурой.';
-    } else if (kind === 'brows') {
-      rec = SERVICES[5];
-      text = 'Для бровей у нас есть <b>Ламинирование (3 000 ₽)</b> — долговременная укладка + уход, и <b>Коррекция с окрашиванием (1 800 ₽)</b>.';
-    }
-    await send(chatId, `${text}\n\nЗапишемся на <b>${rec.name}</b>? Нажмите кнопку или напишите удобный день:`, {
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: `✅ Выбрать: ${rec.name} (${rec.price})`, callback_data: `s:${rec.id}` }],
-          [{ text: 'Посмотреть все услуги', callback_data: 'quiz:all' }],
-        ],
-      },
-    });
+  if (data === 'quiz:all') {
+    await showMenu(chatId);
     return;
   }
 
-  if (data === 'quiz:all') {
-    await showMenu(chatId);
+  if (data.startsWith('quiz:')) {
+    const kind = data.split(':')[1];
+    let buttons = [];
+    let text = '';
+    if (kind === 'nat') {
+      text = 'Для естественного, но заметного взгляда лучше всего подходит <b>Классика (3 500 ₽)</b> или <b>1.5D (3 800 ₽)</b> — реснички выглядят как свои, только гуще и без туши.';
+      buttons = [
+        [{ text: '✅ Выбрать: Классическое (3 500 ₽)', callback_data: 's:cl' }],
+        [{ text: '✅ Выбрать: 1.5D (3 800 ₽)', callback_data: 's:15' }],
+      ];
+    } else if (kind === 'mid') {
+      text = 'Самый любимый объём наших клиенток — <b>2D (4 000 ₽)</b>. Взгляд становится выразительным, но ресницы остаются лёгкими и мягкими.';
+      buttons = [
+        [{ text: '✅ Выбрать: 2D (4 000 ₽)', callback_data: 's:2d' }],
+      ];
+    } else if (kind === 'max') {
+      text = 'Для яркого, пушистого эффекта рекомендуем <b>2.5D (4 500 ₽)</b> или <b>3D (5 000 ₽)</b>. Точный изгиб (лисий, кукольный, лучики) Екатерина подберёт перед процедурой.';
+      buttons = [
+        [{ text: '✅ Выбрать: 2.5D (4 500 ₽)', callback_data: 's:25' }],
+        [{ text: '✅ Выбрать: 3D (5 000 ₽)', callback_data: 's:3d' }],
+      ];
+    } else if (kind === 'brows') {
+      text = 'Для бровей у нас есть <b>Ламинирование (3 000 ₽)</b> — долговременная укладка + уход, и <b>Коррекция с окрашиванием (1 800 ₽)</b>.';
+      buttons = [
+        [{ text: '✅ Выбрать: Ламинирование бровей (3 000 ₽)', callback_data: 's:lm' }],
+        [{ text: '✅ Выбрать: Коррекция и окрашивание (1 800 ₽)', callback_data: 's:br' }],
+      ];
+    }
+    await send(chatId, `${text}\n\nВыберите подходящий вариант или напишите удобный день:`, {
+      reply_markup: {
+        inline_keyboard: [
+          ...buttons,
+          [{ text: '← Посмотреть все услуги', callback_data: 'quiz:all' }],
+        ],
+      },
+    });
     return;
   }
 
@@ -605,7 +616,10 @@ module.exports = async (req, res) => {
       if (/^\/id(@\w+)?$/i.test(text.trim())) {
         await send(chatId, `chat id: <code>${chatId}</code>\ntype: ${msg.chat.type}`);
       } else if (msg.chat.type === 'private') {
-        if (chatId === OWNER) {
+        const replied = msg.reply_to_message && msg.reply_to_message.text;
+        const isOwnerReplyToLead = chatId === OWNER && replied && /ID: (\d+)/.test(replied);
+
+        if (isOwnerReplyToLead) {
           await onOwnerMessage(msg, chatId);
         } else if (text.startsWith('/start')) {
           await showMenu(msg.chat.id);
