@@ -126,7 +126,7 @@ async function saveSession(chatId, session) {
   await sheetCall({ action: 'session_set', chatId: String(chatId), session });
 }
 
-// ---- AI provider auto-detection (Groq / OpenAI / DeepSeek / ProxyAPI / OpenRouter) ----
+// ---- AI provider auto-detection (Groq / Gemini / OpenRouter / OpenAI / ProxyAPI) ----
 function resolveAiEndpoint() {
   if (!AI_KEY) return null;
   if (process.env.AI_BASE_URL) {
@@ -141,10 +141,16 @@ function resolveAiEndpoint() {
       model: process.env.AI_MODEL || 'llama-3.3-70b-versatile',
     };
   }
+  if (AI_KEY.startsWith('AIza')) {
+    return {
+      url: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+      model: process.env.AI_MODEL || 'gemini-2.0-flash',
+    };
+  }
   if (AI_KEY.startsWith('sk-or-')) {
     return {
       url: 'https://openrouter.ai/api/v1/chat/completions',
-      model: process.env.AI_MODEL || 'openai/gpt-4o-mini',
+      model: process.env.AI_MODEL || 'google/gemini-2.0-flash-001',
     };
   }
   return {
@@ -185,6 +191,31 @@ const SYSTEM_PROMPT = `Ты — вежливый, тёплый и лаконич
   "need_human": true или false (true если клиентка просит позвать мастера, сложный вопрос или жалоба)
 }`;
 
+function parseAiResponse(raw) {
+  if (!raw) return null;
+  const cleaned = String(raw).trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    try {
+      const parsed = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+      if (parsed && typeof parsed.reply === 'string' && parsed.reply.trim()) {
+        return parsed;
+      }
+    } catch (_) {
+      // Fall through to plain text handling
+    }
+  }
+  return {
+    reply: cleaned,
+    service: '',
+    time: '',
+    phone: '',
+    ready_to_book: false,
+    need_human: false,
+  };
+}
+
 async function askAi(session, userText, userName) {
   const ep = resolveAiEndpoint();
   if (!ep) return null;
@@ -201,9 +232,8 @@ async function askAi(session, userText, userName) {
       },
       body: JSON.stringify({
         model: ep.model,
-        temperature: 0.4,
+        temperature: 0.5,
         max_tokens: 450,
-        response_format: { type: 'json_object' },
         messages: [
           { role: 'system', content: `${SYSTEM_PROMPT}\n\n${stateHint}` },
           ...history,
@@ -211,103 +241,200 @@ async function askAi(session, userText, userName) {
         ],
       }),
     });
-    if (!r.ok) throw new Error(`AI status ${r.status}`);
+    if (!r.ok) {
+      const errBody = await r.text().catch(() => '');
+      console.error('ai http error', r.status, errBody.slice(0, 200));
+      return { _error: `HTTP ${r.status}: ${errBody.slice(0, 120)}` };
+    }
     const data = await r.json();
     const raw = data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
-    if (!raw) return null;
-    return JSON.parse(raw);
+    return parseAiResponse(raw);
   } catch (e) {
     console.error('ai error', e && e.message);
-    return null;
+    return { _error: e && e.message ? e.message : 'unknown error' };
   }
 }
 
 // ---- Rule-based smart fallback (works with 0 keys or if AI is unreachable) ----
 function detectServiceInText(text) {
   const t = text.toLowerCase();
-  if (/классик/.test(t)) return SERVICES[0];
-  if (/1[.,]5\s*d|полтора/.test(t)) return SERVICES[1];
-  if (/2[.,]5\s*d/.test(t)) return SERVICES[3];
+  if (/классик|один\s+к\s+одн|1\s*d/.test(t)) return SERVICES[0];
+  if (/1[.,]5\s*d|полтора|полуторн/.test(t)) return SERVICES[1];
+  if (/2[.,]5\s*d|два\s+с\s+полов/.test(t)) return SERVICES[3];
   if (/2\s*d|два\s*д|двойн/.test(t)) return SERVICES[2];
   if (/3\s*d|три\s*д|тройн/.test(t)) return SERVICES[4];
   if (/ламинир/.test(t)) return SERVICES[5];
-  if (/бров|окраш|коррекц/.test(t)) return SERVICES[6];
-  if (/снят|сним/.test(t)) return SERVICES[7];
+  if (/коррекц|окраш/.test(t)) return SERVICES[6];
+  if (/снят|сним/.test(t) && !/наращ|сдела|нов/.test(t)) return SERVICES[7];
   return null;
 }
 
 function detectTimeInText(text) {
   const t = text.toLowerCase();
-  if (/(завтра|сегодня|послезавтра|понед|вторн|сред|четв|пятн|субб|воскр|выходн|утр|вечер|днём|днем|после\s*\d|\b\d{1,2}[.:]\d{2}\b|\b\d{1,2}\s*(числ|дек|янв|фев|мар|апр|мая|июн|июл|авг|сен|окт|ноя))/.test(t)) {
+  if (/(завтра|сегодня|послезавтра|понед|вторн|сред[ауы]|четв|пятн|субб|воскр|выходн|на\s+недел|утр|вечер|днём|днем|после\s*\d|к\s*\d{1,2}|\b\d{1,2}[.:]\d{2}\b|\b\d{1,2}\s*(числ|дек|янв|фев|мар|апр|мая|июн|июл|авг|сен|окт|ноя))/.test(t)) {
     return text.trim();
   }
   return '';
 }
 
-function smartFallbackReply(session, text) {
-  const t = text.toLowerCase();
+function firstName(user) {
+  return (user && user.first_name ? user.first_name.trim() : '');
+}
 
-  if (/(сколько\s+стоит|цен[аы]|прайс|стоимост)/.test(t)) {
+function smartFallbackReply(session, text, user) {
+  const t = text.toLowerCase();
+  const name = firstName(user);
+  const hi = name ? `${esc(name)}, з` : 'З';
+
+  // 1) Conversational preferences ("естественно / как свои / первый раз" vs "поярче / погуще")
+  if (/(естествен|натуральн|как\s+свои|не\s+ярк|первый\s+раз|никогда\s+не\s+дела)/.test(t) && !session.service) {
+    return {
+      reply:
+        'Для нежного, естественного взгляда идеально подойдёт <b>Классика (3 500 ₽)</b> или <b>1.5D (3 800 ₽)</b> — реснички выглядят совсем как свои, только гуще и выразительнее, можно не красить тушью.\n\nКакой из этих двух вариантов запишем? Или напишите, в какой день вам удобно прийти:',
+      customKeyboard: {
+        inline_keyboard: [
+          [{ text: '✅ Классическое — 3 500 ₽', callback_data: 's:cl' }],
+          [{ text: '✅ 1.5D (лёгкий объём) — 3 800 ₽', callback_data: 's:15' }],
+          [{ text: 'Посмотреть все услуги', callback_data: 'quiz:all' }],
+        ],
+      },
+    };
+  }
+
+  if (/(погущ|поярч|пушист|объемн|объёмн|выразительн|заметн)/.test(t) && !session.service) {
+    return {
+      reply:
+        'Если хочется выразительной густоты, чаще всего выбирают <b>2D (4 000 ₽)</b> — это золотая середина. А для максимально пушистого взгляда — <b>2.5D (4 500 ₽)</b> или <b>3D (5 000 ₽)</b>.\n\nЧто вам ближе?',
+      customKeyboard: {
+        inline_keyboard: [
+          [{ text: '✅ 2D (выразительный) — 4 000 ₽', callback_data: 's:2d' }],
+          [{ text: '✅ 2.5D (насыщенный) — 4 500 ₽', callback_data: 's:25' }],
+          [{ text: '✅ 3D (пушистый) — 5 000 ₽', callback_data: 's:3d' }],
+        ],
+      },
+    };
+  }
+
+  // 2) Effects (лисий, кукольный, лучики, аниме, мокрый, изгиб)
+  if (/(лисий|кукольн|белич|лучик|аниме|мокрый|изгиб|коричнев|цветн|эффект)/.test(t)) {
+    return {
+      reply:
+        'Любой эффект — лисий, натуральный, кукольный, беличий, «лучики/аниме» или мокрый — Екатерина подбирает прямо перед процедурой под форму ваших глаз. <b>Доплаты за эффект и изгиб нет</b>, цена зависит только от густоты (от 3 500 ₽ за классику до 5 000 ₽ за 3D).\n\nКакую густоту вы обычно носите и когда вам удобно прийти?',
+      showMenu: !session.service,
+    };
+  }
+
+  // 3) Removal question ("снять старые + нарастить" vs "просто снять")
+  if (/(снят|сним|чужи[ех]|стары[ех])/.test(t)) {
+    return {
+      reply:
+        'Бережное снятие ресниц занимает 15–20 минут (без жжения, специальным кремом-ремувером) и стоит <b>500 ₽</b>.\n\nВам нужно только снятие или снятие + новое наращивание?',
+      showMenu: !session.service,
+    };
+  }
+
+  // 4) Prices
+  if (/(сколько\s+стоит|цен[аыу]|прайс|стоимост|почем|почём)/.test(t)) {
     const list = SERVICES.map((s) => `• ${s.name} — <b>${s.price}</b>`).join('\n');
     return {
-      reply: `Актуальный прайс студии <b>Lablook</b>:\n\n${list}\n\nПодбор изгиба и эффекта (натуральный, лисий, кукольный, лучики) входит в стоимость. На какую процедуру хотите записаться?`,
+      reply: `С удовольствием сориентирую по ценам студии <b>Lablook</b>:\n\n${list}\n\nПодбор эффекта и изгиба уже входит в стоимость. На какую процедуру вам присмотреть окошко?`,
       showMenu: true,
     };
   }
 
-  if (/(где\s+наход|адрес|метро|как\s+дойт|как\s+доех|парковк|локац)/.test(t)) {
+  // 5) Address / metro / parking
+  if (/(где\s+наход|адрес|метро|как\s+дойт|как\s+доех|парковк|локац|куда\s+ехат|район)/.test(t)) {
     return {
       reply:
-        'Мы находимся по адресу: <b>Москва, Шарикоподшипниковская улица, 22</b> (удобно пешком от м. Дубровка или Волгоградский проспект).\n\nПриём по предварительной записи. Перед визитом пришлём подробную схему входа и парковки. Записать вас?',
+        'Мы находимся в уютном кабинете по адресу: <b>Москва, Шарикоподшипниковская улица, 22</b> (пешком от м. Дубровка или Волгоградский проспект).\n\nКогда запишетесь, пришлём подробный ориентир, как зайти и где парковка. На какой день вам посмотреть время?',
     };
   }
 
-  if (/(сколько\s+по\s+врем|сколько\s+длит|долго\s+ли|по\s+времени)/.test(t)) {
+  // 6) Duration
+  if (/(сколько\s+по\s+врем|сколько\s+длит|долго\s+ли|по\s+времени|занимает\s+врем)/.test(t)) {
     return {
       reply:
-        'По времени процедура занимает:\n• Классика и 1.5D — около 1.5–2 часов\n• 2D–3D — 2–2.5 часа\n• Ламинирование или оформление бровей — 45–60 минут\n\nКушетка мягкая и удобная, многие клиентки засыпают. Какой объём вам ближе?',
+        'По времени процедура занимает:\n• Классика и 1.5D — около 1.5–2 часов\n• 2D–3D — 2–2.5 часа\n• Ламинирование или оформление бровей — 45–60 минут\n\nКушетка очень мягкая и удобная, многие клиентки у нас спят 😊 Какой объём вам хочется сделать?',
     };
   }
 
-  if (/(больно|аллерг|чувствит|глаза\s+слез|щипл)/.test(t)) {
+  // 7) Pain / allergy / safety
+  if (/(больно|аллерг|чувствит|глаза\s+слез|щипл|беремен|линз)/.test(t)) {
     return {
       reply:
-        'Процедура проходит совершенно безболезненно — без жжения и слёз. Екатерина работает аккуратно с отступом от века, опыт 9 лет. Если глаза чувствительные, предупредите — подберём максимально щадящие материалы.',
+        'Процедура проходит совершенно комфортно — без жжения, склеек и слёз. Екатерина работает с правильным микро-отступом от века (опыт 9 лет). В контактных линзах приходить тоже можно.\n\nХотите записаться на процедуру?',
     };
   }
 
-  if (/(сколько\s+нос|долго\s+держ|срок\s+носк|гарант)/.test(t)) {
+  // 8) Wear time / care
+  if (/(сколько\s+нос|долго\s+держ|срок\s+носк|гарант|уход|мочит)/.test(t)) {
     return {
       reply:
-        'Ресницы носятся <b>4–6 недель</b> и отрастают плавно, без проплешин. После процедуры Екатерина даст щёточку и расскажет, как ухаживать.',
+        'Реснички носятся <b>4–6 недель</b> и отрастают плавно, без проплешин. После процедуры Екатерина подарит щёточку и расскажет, как ухаживать.\n\nПодберём удобный день для записи?',
     };
   }
 
-  if (/(не\s+знаю|помог\w+\s+выбр|какой\s+объем|какой\s+эффект|что\s+выбрать|посовет)/.test(t)) {
+  // 9) Help choosing
+  if (/(не\s+знаю|помог\w+|какой\s+объем|какой\s+эффект|что\s+выбрать|посовет|подбер|консультац)/.test(t)) {
     return {
       reply:
-        'С удовольствием подскажу! Скажите, какой результат вам ближе:\n\n1️⃣ <b>Естественный</b> — как свои, только гуще и темнее (Классика 3 500 ₽ или 1.5D 3 800 ₽)\n2️⃣ <b>Выразительный</b> — заметная густота без перегруза, самый популярный выбор (2D — 4 000 ₽)\n3️⃣ <b>Яркий пушистый объём</b> (2.5D — 4 500 ₽ или 3D — 5 000 ₽)\n\nА изгиб и эффект (лисий, натуральный, кукольный, аниме) Екатерина подберёт под форму ваших глаз перед процедурой.',
+        'Давайте подберём вместе! Скажите, какой результат вам ближе:\n\n1️⃣ <b>Естественный</b> — как свои, только гуще и темнее (Классика 3 500 ₽ или 1.5D 3 800 ₽)\n2️⃣ <b>Выразительный</b> — заметная густота без перегруза, самый популярный выбор (2D — 4 000 ₽)\n3️⃣ <b>Яркий пушистый объём</b> (2.5D — 4 500 ₽ или 3D — 5 000 ₽)\n\nМожете нажать кнопку ниже или просто написать своими словами:',
+      customKeyboard: {
+        inline_keyboard: [
+          [{ text: '🌿 Естественный (Классика / 1.5D)', callback_data: 'quiz:nat' }],
+          [{ text: '✨ Выразительный (2D)', callback_data: 'quiz:mid' }],
+          [{ text: '🔥 Пушистый объём (2.5D / 3D)', callback_data: 'quiz:max' }],
+          [{ text: '🤍 Брови', callback_data: 'quiz:brows' }],
+        ],
+      },
     };
   }
 
-  // Step-by-step booking progression
+  // 10) Step-by-step booking progression when service or time is already captured
   if (session.service && !session.time && !session.phone) {
     return {
-      reply: `Отлично, записала услугу: <b>${esc(session.service)}</b>.\n\nВ какой день и время вам было бы удобно прийти? (Например: «в субботу после 14:00» или «завтра вечером»)`,
+      reply: `Отлично, записала услугу: <b>${esc(session.service)}</b> ✨\n\nПодскажите, в какой день и время вам было бы удобно прийти? (Например: «в субботу после 14:00» или «завтра вечером»)`,
     };
   }
 
   if (session.service && session.time && !session.phone) {
     return {
-      reply: `Поняла, ориентируемся на: <b>${esc(session.time)}</b>.\n\nОставьте, пожалуйста, ваш номер телефона (можно нажать кнопку <b>«📱 Отправить мой номер телефона»</b> внизу экрана или написать цифрами), и Екатерина подтвердит окошко.`,
+      reply: `Поняла вас: <b>${esc(session.service)}</b>, по времени — <b>${esc(session.time)}</b>.\n\nОставьте, пожалуйста, ваш номер телефона (удобнее всего нажать кнопку <b>«📱 Отправить мой номер телефона»</b> внизу или просто написать цифрами), и Екатерина свяжется с вами подтвердить окошко.`,
       askContact: true,
     };
   }
 
   if (!session.service && session.time && !session.phone) {
     return {
-      reply: `Записала пожелание по времени (${esc(session.time)}). А какую услугу выбираете? Можно нажать на кнопку ниже или написать словами.`,
+      reply: `Пожелание по времени записала (<b>${esc(session.time)}</b>).\n\nУточните, пожалуйста, какую процедуру планируете сделать? Можно выбрать кнопкой или написать словами (например: «2D» или «классику»):`,
       showMenu: true,
+    };
+  }
+
+  // 11) Greetings & general booking intent ("привет", "хочу записаться на ресницы", "есть окошки?")
+  if (/(привет|здравствуй|добрый\s+(день|вечер|утро)|доброго|хочу\s+записат|записат\w*\s+на|хочу\s+на\s+ресниц|хочу\s+ресниц|сделать\s+ресниц|нарастит|окошк|свободн\w+\s+мест|запись)/.test(t)) {
+    if (/бров/.test(t) && !/ресниц/.test(t)) {
+      return {
+        reply: `${hi}дравствуйте! С радостью запишем вас на бровки к Екатерине 🤍\n\nУ нас есть:\n• <b>Ламинирование бровей</b> — 3 000 ₽\n• <b>Коррекция и окрашивание</b> — 1 800 ₽\n\nЧто выбираете и в какой день вам удобно прийти?`,
+        customKeyboard: {
+          inline_keyboard: [
+            [{ text: 'Ламинирование бровей — 3 000 ₽', callback_data: 's:lm' }],
+            [{ text: 'Коррекция и окрашивание — 1 800 ₽', callback_data: 's:br' }],
+          ],
+        },
+      };
+    }
+
+    return {
+      reply: `${hi}дравствуйте! С удовольствием помогу записаться к мастеру Екатерине ✨\n\nПодскажите, какой объём ресничек вы хотите сделать (например, классику, 1.5D, 2D, 3D) и в какой день вам удобно? Если не уверены с объёмом — нажмите <b>«✨ Не знаю, помогите подобрать»</b> ниже, мы выберем за полминуты:`,
+      showMenu: true,
+    };
+  }
+
+  // 12) Thanks / bye
+  if (/^(спасибо|благодарю|поняла|понял|хорошо|ок|окей|супер|отлично)[!.)\s]*$/i.test(t)) {
+    return {
+      reply: 'Всегда пожалуйста! Если появятся вопросы или захотите выбрать время — просто напишите мне 🤍',
     };
   }
 
@@ -529,10 +656,12 @@ async function onClientMessage(msg) {
   }
 
   // 4) Rule-based smart dialogue & FAQ
-  const smart = smartFallbackReply(session, text);
+  const smart = smartFallbackReply(session, text, msg.from);
   if (smart) {
     await saveSession(chatId, session);
-    const extra = smart.showMenu
+    const extra = smart.customKeyboard
+      ? { reply_markup: smart.customKeyboard }
+      : smart.showMenu
       ? { reply_markup: servicesKeyboard() }
       : smart.askContact
       ? { reply_markup: contactReplyKeyboard() }
@@ -541,14 +670,15 @@ async function onClientMessage(msg) {
     return;
   }
 
-  // 5) Unknown free-form question -> forward to owner/group
+  // 5) Unknown free-form question -> forward to owner/group with a warm reply
   await saveSession(chatId, session);
   await notify(
     `<b>Вопрос от клиентки</b>\n${esc(who(msg.from))}\n\n${esc(text)}\n\nID: ${chatId}\n<i>Ответьте на это сообщение, и ответ уйдёт клиентке.</i>`
   );
   await send(
     chatId,
-    'Передала ваш вопрос мастеру Екатерине — ответим здесь же в ближайшее время. Если хотите посмотреть услуги и цены, нажмите /start'
+    'Я передала ваше сообщение мастеру Екатерине — она скоро ответит вам прямо здесь 🤍\n\nА пока, если хотите, можете присмотреть услугу или подобрать объём кнопками ниже:',
+    { reply_markup: servicesKeyboard() }
   );
 }
 
@@ -615,6 +745,27 @@ module.exports = async (req, res) => {
 
       if (/^\/id(@\w+)?$/i.test(text.trim())) {
         await send(chatId, `chat id: <code>${chatId}</code>\ntype: ${msg.chat.type}`);
+      } else if (/^\/ai(@\w+)?$/i.test(text.trim())) {
+        const ep = resolveAiEndpoint();
+        if (!ep) {
+          await send(
+            chatId,
+            '⚠️ Переменная <code>AI_API_KEY</code> не видна боту. Проверьте в Vercel → Settings → Environment Variables, что имя точно <code>AI_API_KEY</code>, и после добавления был сделан коммит или Redeploy.'
+          );
+        } else {
+          const probe = await askAi({ history: [] }, 'Привет! Скажи в 1 предложении кто ты.', 'Тест');
+          if (probe && probe.reply) {
+            await send(
+              chatId,
+              `✅ <b>ИИ подключён и работает!</b>\nМодель: <code>${esc(ep.model)}</code>\nТестовый ответ: <i>${esc(probe.reply)}</i>`
+            );
+          } else {
+            await send(
+              chatId,
+              `⚠️ Ключ найден (<code>${esc(ep.model)}</code>), но сервер ИИ вернул ошибку:\n<code>${esc((probe && probe._error) || 'пустой ответ')}</code>`
+            );
+          }
+        }
       } else if (msg.chat.type === 'private') {
         const replied = msg.reply_to_message && msg.reply_to_message.text;
         const isOwnerReplyToLead = chatId === OWNER && replied && /ID: (\d+)/.test(replied);
