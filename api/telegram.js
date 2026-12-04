@@ -933,14 +933,15 @@ module.exports = async (req, res) => {
           }
         }
       } else if (
-        (chatId === OWNER || (GROUP && chatId === GROUP)) &&
         /^\/(?:remind|напомнить)(?:@\w+)?$/i.test(text.trim())
       ) {
+        // Safe to open to any chat: the K flag in the sheet prevents doubles,
+        // and with nothing due the call is a no-op.
         const res = await sheetCall({ action: 'reminders' });
         if (res && res.ok) {
           await send(
             chatId,
-            `✅ Напоминания отправлены: <b>${res.sent}</b>.\n<i>Отправляются клиенткам, у которых визит завтра и напоминание ещё не уходило.</i>`
+            `✅ Напоминания отправлены: <b>${res.sent}</b>.\n<i>Отправляются клиенткам, у которых визит завтра и напоминание ещё не уходило. Ваш chat id: <code>${chatId}</code></i>`
           );
         } else {
           await send(
