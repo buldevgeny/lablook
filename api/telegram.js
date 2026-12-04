@@ -555,7 +555,9 @@ async function finalizeBooking(msg, session, extraWish) {
       : 'ВНИМАНИЕ: в таблицу не записалось, заявка только здесь.';
 
   await notify(
-    `<b>Новая заявка</b>\nКлиентка: ${esc(who(msg.from))}\nТелефон: ${esc(session.phone)}\nУслуга: ${esc(serviceName)}${servicePrice ? ` (${esc(servicePrice)})` : ''}\nПожелания: ${esc(wishes || '—')}\nВремя заявки: ${esc(nowMoscow())}\n\nID: ${chatId}\n<i>${sheetNote}</i>\n<i>Ответьте на это сообщение, и ответ уйдёт клиентке.</i>`
+    `<b>Новая заявка</b>\nКлиентка: ${esc(who(msg.from))}\nТелефон: ${esc(session.phone)}\nУслуга: ${esc(serviceName)}${servicePrice ? ` (${esc(servicePrice)})` : ''}\nПожелания: ${esc(wishes || '—')}\nВремя заявки: ${esc(nowMoscow())}\n\nID: ${chatId}\n<i>${sheetNote}</i>\n<i>Ответьте на это сообщение, и ответ уйдёт клиентке.</i>${
+      saved.status === 'ok' ? '\n<i>Когда согласуете время визита — ответьте на это сообщение: /визит 05.12 14:00. Клиентка получит напоминание накануне в 10:00.</i>' : ''
+    }`
   );
 
   // Clear booking draft but keep history
@@ -819,6 +821,38 @@ async function onNonText(msg) {
 async function onOwnerMessage(msg, where) {
   const back = where || GROUP || OWNER;
   const replied = msg.reply_to_message && msg.reply_to_message.text;
+  const text = (msg.text || '').trim();
+
+  const rowMatch = replied && /строк[аеу]\s+(\d+)/i.exec(replied);
+  const visitCmd =
+    /^\/(?:vis|visit|визит)\S*\s+(.+)$/i.exec(text);
+  if (visitCmd) {
+    if (!rowMatch) {
+      await send(
+        back,
+        'Чтобы поставить дату визита, ответьте этой командой (reply) на карточку заявки — в ней указан номер строки.\nФормат: /визит 05.12 14:00'
+      );
+      return;
+    }
+    const res = await sheetCall({
+      action: 'set_visit',
+      row: Number(rowMatch[1]),
+      date: visitCmd[1].trim(),
+    });
+    if (res && res.ok) {
+      await send(
+        back,
+        `✅ Дата визита записана: <b>${esc(res.visit || visitCmd[1])}</b> (строка ${rowMatch[1]}).\nКлиентка получит напоминание накануне в 10:00.`
+      );
+    } else {
+      await send(
+        back,
+        '⚠️ Не получилось записать дату в таблицу. Проверьте формат: <code>/визит 05.12 14:00</code>'
+      );
+    }
+    return;
+  }
+
   const m = replied && /ID: (\d+)/.exec(replied);
   if (m && msg.text) {
     await send(m[1], esc(msg.text));
@@ -826,7 +860,10 @@ async function onOwnerMessage(msg, where) {
     return;
   }
   if (msg.text === '/start') {
-    await send(back, 'Вы получаете заявки Lablook. Чтобы ответить клиентке, отвечайте (reply) на её сообщение.');
+    await send(
+      back,
+      'Вы получаете заявки Lablook. Чтобы ответить клиентке, отвечайте (reply) на её сообщение.\nДата визита: reply на карточку + <code>/визит 05.12 14:00</code>.'
+    );
   }
 }
 
@@ -894,6 +931,22 @@ module.exports = async (req, res) => {
               '⚠️ Запрос к таблице не прошёл. Проверьте в Google Apps Script: Начать развертывание → Управление развертываниями → карандаш → Новая версия → Развернуть (доступ: Все / Anyone).'
             );
           }
+        }
+      } else if (
+        (chatId === OWNER || (GROUP && chatId === GROUP)) &&
+        /^\/(?:remind|напомнить)(?:@\w+)?$/i.test(text.trim())
+      ) {
+        const res = await sheetCall({ action: 'reminders' });
+        if (res && res.ok) {
+          await send(
+            chatId,
+            `✅ Напоминания отправлены: <b>${res.sent}</b>.\n<i>Отправляются клиенткам, у которых визит завтра и напоминание ещё не уходило.</i>`
+          );
+        } else {
+          await send(
+            chatId,
+            '⚠️ Не удалось запустить напоминания. Проверьте, что в Apps Script задеплоена новая версия (Управление развертываниями → карандаш → Новая версия).'
+          );
         }
       } else if (msg.chat.type === 'private') {
         const replied = msg.reply_to_message && msg.reply_to_message.text;
