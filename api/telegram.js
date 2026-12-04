@@ -83,13 +83,17 @@ function nowMoscow() {
 
 function findPhone(text) {
   const s = String(text || '');
-  const full = s.match(/(?:\+7|8)[\s\-()]*\d{3}[\s\-()]*\d{3}[\s\-()]*\d{2}[\s\-()]*\d{2}/);
+  const full = s.match(/(?:\+7|8|7)[\s\-()]*9\d{2}[\s\-()]*\d{3}[\s\-()]*\d{2}[\s\-()]*\d{2}/);
   if (full) return full[0].trim();
+  const any11 = s.match(/(?:\+7|8)[\s\-()]*\d{3}[\s\-()]*\d{3}[\s\-()]*\d{2}[\s\-()]*\d{2}/);
+  if (any11) return any11[0].trim();
   const bare = s.match(/\b9\d{2}[\s\-()]*\d{3}[\s\-()]*\d{2}[\s\-()]*\d{2}\b/);
   return bare ? `+7 ${bare[0].trim()}` : '';
 }
 
 // ---- Google Apps Script bridge: leads + lightweight per-chat memory ----
+const memSessions = new Map();
+
 async function sheetCall(payload) {
   if (!SHEET_URL) return null;
   try {
@@ -98,8 +102,16 @@ async function sheetCall(payload) {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    if (!r.ok) throw new Error(`status ${r.status}`);
-    return await r.json().catch(() => ({}));
+    const text = await r.text().catch(() => '');
+    if (!r.ok) {
+      console.error('sheet status error', r.status, text.slice(0, 120));
+      return null;
+    }
+    try {
+      return JSON.parse(text);
+    } catch (_) {
+      return { ok: true, raw: text.slice(0, 120) };
+    }
   } catch (e) {
     console.error('sheet error', e && e.message);
     return null;
@@ -112,18 +124,34 @@ async function saveLead(row) {
     return { status: 'no-sheet', row: null };
   }
   const body = await sheetCall({ action: 'lead', row });
-  if (!body) return { status: 'error', row: null };
+  if (!body || body.ok === false) return { status: 'error', row: null };
   return { status: 'ok', row: body.row || null };
 }
 
 async function getSession(chatId) {
-  const res = await sheetCall({ action: 'session_get', chatId: String(chatId) });
-  if (res && res.session && typeof res.session === 'object') return res.session;
-  return { service: '', time: '', phone: '', name: '', history: [] };
+  const key = String(chatId);
+  const local = memSessions.get(key);
+  const res = await sheetCall({ action: 'session_get', chatId: key });
+  if (res && res.session && typeof res.session === 'object') {
+    const merged = {
+      service: res.session.service || (local && local.service) || '',
+      time: res.session.time || (local && local.time) || '',
+      phone: res.session.phone || (local && local.phone) || '',
+      name: res.session.name || (local && local.name) || '',
+      history: Array.isArray(res.session.history) && res.session.history.length
+        ? res.session.history
+        : (local && local.history) || [],
+    };
+    memSessions.set(key, merged);
+    return merged;
+  }
+  return local || { service: '', time: '', phone: '', name: '', history: [] };
 }
 
 async function saveSession(chatId, session) {
-  await sheetCall({ action: 'session_set', chatId: String(chatId), session });
+  const key = String(chatId);
+  memSessions.set(key, session);
+  await sheetCall({ action: 'session_set', chatId: key, session });
 }
 
 // ---- AI provider auto-detection (Groq / Gemini / OpenRouter / OpenAI / ProxyAPI) ----
@@ -262,7 +290,9 @@ async function askAi(session, userText, userName) {
   const ep = resolveAiEndpoint();
   if (!ep) return null;
 
-  const stateHint = `Известно о клиентке (${userName}): услуга="${session.service || ''}", время="${session.time || ''}", телефон="${session.phone || ''}".`;
+  const stateHint = session.phone
+    ? `Известно о клиентке (${userName}): услуга="${session.service || ''}", время="${session.time || ''}", телефон="${session.phone}". Все данные есть, можно подтверждать передачу заявки мастеру.`
+    : `Известно о клиентке (${userName}): услуга="${session.service || ''}", время="${session.time || ''}", телефон НЕ УКАЗАН. ВАЖНО: пока телефон не указан, ЗАПИСЬ НЕ ЗАВЕРШЕНА — категорически нельзя писать «записали ваш запрос» или «передадим мастеру». Если услуга и время уже известны, обязательно попроси клиентку нажать кнопку «📱 Отправить мой номер телефона» внизу или написать номер цифрами.`;
   const history = Array.isArray(session.history) ? session.history.slice(-8) : [];
 
   const modelsToTry = ep.isGroq && !process.env.AI_MODEL
@@ -665,12 +695,20 @@ async function onClientMessage(msg) {
     if (ai.time) session.time = ai.time;
     if (ai.phone && findPhone(ai.phone)) session.phone = findPhone(ai.phone);
 
+    // Also inspect AI reply text itself in case the model answered in plain text
+    if (!session.service) {
+      const svcInAi = detectServiceInText(ai.reply);
+      if (svcInAi) session.service = svcInAi.name;
+    }
+
     session.history = (session.history || []).slice(-6).concat([
       { role: 'user', content: text },
       { role: 'assistant', content: ai.reply },
     ]);
 
-    const hasBookingData = Boolean(session.phone && (session.service || session.time || ai.ready_to_book));
+    const hasBookingData = Boolean(
+      session.phone && (phoneInMsg || session.service || session.time || ai.ready_to_book)
+    );
     if (hasBookingData) {
       await finalizeBooking(msg, session, text);
       await send(chatId, ai.reply, { reply_markup: { remove_keyboard: true } });
@@ -679,10 +717,14 @@ async function onClientMessage(msg) {
 
     await saveSession(chatId, session);
 
-    const needPhoneNow = Boolean(session.service && session.time && !session.phone);
+    const needPhoneNow = Boolean((session.service || session.time) && !session.phone);
+    let replyText = ai.reply;
+    if (session.service && session.time && !session.phone && !/телефон|номер/i.test(replyText)) {
+      replyText += '\n\nЧтобы закрепить запись, нажмите кнопку <b>«📱 Отправить мой номер телефона»</b> внизу или напишите ваш номер цифрами:';
+    }
     await send(
       chatId,
-      ai.reply,
+      replyText,
       needPhoneNow ? { reply_markup: contactReplyKeyboard() } : {}
     );
 
@@ -824,6 +866,32 @@ module.exports = async (req, res) => {
             await send(
               chatId,
               `⚠️ Ключ найден (<code>${esc(ep.model)}</code>), но сервер ИИ вернул ошибку:\n<code>${esc((probe && probe._error) || 'пустой ответ')}</code>`
+            );
+          }
+        }
+      } else if (/^\/sheet(@\w+)?$/i.test(text.trim())) {
+        if (!SHEET_URL) {
+          await send(chatId, '⚠️ Переменная <code>LEADS_SHEET_URL</code> не задана в Vercel.');
+        } else {
+          const testSave = await saveLead([
+            nowMoscow(),
+            'ТЕСТ ПРОВЕРКИ',
+            '+7 900 000-00-00',
+            'Проверка связи',
+            '0 ₽',
+            'Тест команды /sheet',
+            '',
+            String(chatId),
+          ]);
+          if (testSave.status === 'ok') {
+            await send(
+              chatId,
+              `✅ <b>Таблица подключена и записывает!</b>\nДобавлена тестовая строка № <code>${testSave.row || '—'}</code>.`
+            );
+          } else {
+            await send(
+              chatId,
+              '⚠️ Запрос к таблице не прошёл. Проверьте в Google Apps Script: Начать развертывание → Управление развертываниями → карандаш → Новая версия → Развернуть (доступ: Все / Anyone).'
             );
           }
         }
