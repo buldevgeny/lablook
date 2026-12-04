@@ -127,6 +127,47 @@ async function saveSession(chatId, session) {
 }
 
 // ---- AI provider auto-detection (Groq / Gemini / OpenRouter / OpenAI / ProxyAPI) ----
+const GROQ_CANDIDATES = [
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'meta-llama/llama-4-maverick-17b-128e-instruct',
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'qwen/qwen3-32b',
+  'llama-3.1-8b-instant',
+  'llama-3.3-70b-versatile',
+];
+
+let cachedGroqModel = '';
+
+async function pickGroqModel() {
+  if (process.env.AI_MODEL) return process.env.AI_MODEL;
+  if (cachedGroqModel) return cachedGroqModel;
+  try {
+    const r = await fetch('https://api.groq.com/openai/v1/models', {
+      headers: { authorization: `Bearer ${AI_KEY}` },
+    });
+    if (r.ok) {
+      const data = await r.json();
+      const ids = (data.data || [])
+        .map((m) => m.id)
+        .filter((id) => id && !/whisper|tts|guard|embed|vision|orpheus|playai/i.test(id));
+      for (const pref of GROQ_CANDIDATES) {
+        if (ids.includes(pref)) {
+          cachedGroqModel = pref;
+          return pref;
+        }
+      }
+      if (ids.length > 0) {
+        cachedGroqModel = ids[0];
+        return ids[0];
+      }
+    }
+  } catch (_) {
+    // ignore and fall back
+  }
+  return GROQ_CANDIDATES[0];
+}
+
 function resolveAiEndpoint() {
   if (!AI_KEY) return null;
   if (process.env.AI_BASE_URL) {
@@ -138,7 +179,8 @@ function resolveAiEndpoint() {
   if (AI_KEY.startsWith('gsk_')) {
     return {
       url: 'https://api.groq.com/openai/v1/chat/completions',
-      model: process.env.AI_MODEL || 'llama-3.3-70b-versatile',
+      model: process.env.AI_MODEL || cachedGroqModel || 'auto-groq',
+      isGroq: true,
     };
   }
   if (AI_KEY.startsWith('AIza')) {
@@ -223,36 +265,52 @@ async function askAi(session, userText, userName) {
   const stateHint = `Известно о клиентке (${userName}): услуга="${session.service || ''}", время="${session.time || ''}", телефон="${session.phone || ''}".`;
   const history = Array.isArray(session.history) ? session.history.slice(-8) : [];
 
-  try {
-    const r = await fetch(ep.url, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${AI_KEY}`,
-      },
-      body: JSON.stringify({
-        model: ep.model,
-        temperature: 0.5,
-        max_tokens: 450,
-        messages: [
-          { role: 'system', content: `${SYSTEM_PROMPT}\n\n${stateHint}` },
-          ...history,
-          { role: 'user', content: userText },
-        ],
-      }),
-    });
-    if (!r.ok) {
-      const errBody = await r.text().catch(() => '');
-      console.error('ai http error', r.status, errBody.slice(0, 200));
-      return { _error: `HTTP ${r.status}: ${errBody.slice(0, 120)}` };
+  const modelsToTry = ep.isGroq && !process.env.AI_MODEL
+    ? [await pickGroqModel(), ...GROQ_CANDIDATES].filter((v, i, a) => v && a.indexOf(v) === i)
+    : [ep.model];
+
+  let lastErr = '';
+  for (const model of modelsToTry) {
+    try {
+      const r = await fetch(ep.url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${AI_KEY}`,
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.5,
+          max_tokens: 450,
+          messages: [
+            { role: 'system', content: `${SYSTEM_PROMPT}\n\n${stateHint}` },
+            ...history,
+            { role: 'user', content: userText },
+          ],
+        }),
+      });
+      if (!r.ok) {
+        const errBody = await r.text().catch(() => '');
+        lastErr = `HTTP ${r.status} (${model}): ${errBody.slice(0, 120)}`;
+        console.error('ai http error', lastErr);
+        // If 404/400 model not found, try the next candidate
+        if (r.status === 404 || r.status === 400) continue;
+        return { _error: lastErr };
+      }
+      const data = await r.json();
+      const raw = data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+      const parsed = parseAiResponse(raw);
+      if (parsed) {
+        cachedGroqModel = model;
+        parsed._model = model;
+        return parsed;
+      }
+    } catch (e) {
+      lastErr = e && e.message ? e.message : 'unknown error';
+      console.error('ai error', lastErr);
     }
-    const data = await r.json();
-    const raw = data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
-    return parseAiResponse(raw);
-  } catch (e) {
-    console.error('ai error', e && e.message);
-    return { _error: e && e.message ? e.message : 'unknown error' };
   }
+  return { _error: lastErr || 'no working model found' };
 }
 
 // ---- Rule-based smart fallback (works with 0 keys or if AI is unreachable) ----
@@ -278,7 +336,9 @@ function detectTimeInText(text) {
 }
 
 function firstName(user) {
-  return (user && user.first_name ? user.first_name.trim() : '');
+  const fn = user && user.first_name ? user.first_name.trim() : '';
+  // Use first_name only if it looks like a real Cyrillic name (2..15 letters), not a nickname
+  return /^[А-ЯЁа-яё]{2,15}$/.test(fn) ? fn : '';
 }
 
 function smartFallbackReply(session, text, user) {
@@ -598,7 +658,8 @@ async function onClientMessage(msg) {
   }
 
   // 1) Try AI assistant if API key is configured
-  const ai = await askAi(session, text, who(msg.from));
+  const humanName = firstName(msg.from) || 'клиентка';
+  const ai = await askAi(session, text, humanName);
   if (ai && ai.reply) {
     if (ai.service) session.service = ai.service;
     if (ai.time) session.time = ai.time;
@@ -753,11 +814,11 @@ module.exports = async (req, res) => {
             '⚠️ Переменная <code>AI_API_KEY</code> не видна боту. Проверьте в Vercel → Settings → Environment Variables, что имя точно <code>AI_API_KEY</code>, и после добавления был сделан коммит или Redeploy.'
           );
         } else {
-          const probe = await askAi({ history: [] }, 'Привет! Скажи в 1 предложении кто ты.', 'Тест');
+          const probe = await askAi({ history: [] }, 'Привет! Скажи в 1 предложении кто ты.', 'Клиентка');
           if (probe && probe.reply) {
             await send(
               chatId,
-              `✅ <b>ИИ подключён и работает!</b>\nМодель: <code>${esc(ep.model)}</code>\nТестовый ответ: <i>${esc(probe.reply)}</i>`
+              `✅ <b>ИИ подключён и работает!</b>\nМодель: <code>${esc(probe._model || ep.model)}</code>\nТестовый ответ: <i>${esc(probe.reply)}</i>`
             );
           } else {
             await send(
