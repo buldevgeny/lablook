@@ -128,6 +128,16 @@ function normPhone(raw) {
   return String(raw || '').trim();
 }
 
+// Text without the phone number and stray separators — what belongs in the sheet.
+function stripPhone(text) {
+  return String(text || '')
+    .replace(/(?:\+7|8|7)?[\s\-()]*9\d{2}[\s\-()]*\d{3}[\s\-()]*\d{2}[\s\-()]*\d{2}/g, ' ')
+    .replace(/\b\d{10,11}\b/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/[,\-;:\s]+$/, '')
+    .trim();
+}
+
 function findPhone(text) {
   const s = String(text || '');
   const full = s.match(/(?:\+7|8|7)[\s\-()]*9\d{2}[\s\-()]*\d{3}[\s\-()]*\d{2}[\s\-()]*\d{2}/);
@@ -409,14 +419,8 @@ function detectServiceInText(text) {
 }
 
 function detectTimeInText(text) {
-  // Drop the phone and its digits so the wish reads "завтра в 15", not
-  // "завтра в 15 79670866658".
-  const cleaned = String(text || '')
-    .replace(/(?:\+7|8|7)?[\s\-()]*9\d{2}[\s\-()]*\d{3}[\s\-()]*\d{2}[\s\-()]*\d{2}/g, ' ')
-    .replace(/\b\d{10,11}\b/g, ' ')
-    .replace(/\s{2,}/g, ' ')
-    .replace(/[,\-;:\s]+$/, '')
-    .trim();
+  // Drop the phone so the wish reads "завтра в 16:00", not "16 79670866658".
+  const cleaned = stripPhone(text);
   const t = cleaned.toLowerCase();
   if (/(завтра|сегодня|послезавтра|понед|вторн|сред[ауы]|четв|пятн|субб|воскр|выходн|на\s+недел|утр|вечер|днём|днем|после\s*\d|к\s*\d{1,2}|\b\d{1,2}[.:]\d{2}\b|\b\d{1,2}\s*(числ|дек|янв|фев|мар|апр|мая|июн|июл|авг|сен|окт|ноя))/.test(t)) {
     return cleaned;
@@ -620,7 +624,12 @@ async function finalizeBooking(msg, session, extraWish) {
   const svcObj = SERVICES.find((s) => s.name === session.service);
   const serviceName = session.service || 'Консультация / подбор на месте';
   const servicePrice = svcObj ? svcObj.price : '';
-  const wishes = [session.time, extraWish].filter(Boolean).join(' | ');
+  // "Пожелания" carries the wish once: the raw message is added only when it
+  // says something the cleaned wish does not already contain.
+  const wishTime = stripPhone(session.time);
+  const extra = stripPhone(extraWish);
+  const extraUseful = extra && extra !== wishTime && !wishTime.includes(extra);
+  const wishes = [wishTime, extraUseful ? extra : ''].filter(Boolean).join(' | ');
 
   const saved = await saveLead([
     nowMoscow(),
