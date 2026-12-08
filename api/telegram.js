@@ -112,6 +112,8 @@ function dateHint() {
     'ПОСЛЕЗАВТРА: ' + moscowDayLong(2) + ' (' + moscowDayShort(2) + ').',
     'Дни недели бери только отсюда. Если клиентка говорит «завтра» — это ' +
       moscowDayLong(1) + ', а не любой другой день. Никогда не называй день недели, которого нет в этом блоке.',
+    'Как называть дату: выбери ОДНУ форму — либо «завтра в 15:00», либо «среда, 9 декабря в 15:00». ' +
+      'Не смешивай их: «завтра, 9 декабря 2026 в 15:00» — ошибка, так писать нельзя. Год не указывай, если он текущий.',
   ].join('\n');
 }
 
@@ -297,7 +299,8 @@ const SYSTEM_PROMPT = `Ты — вежливый, тёплый и лаконич
 1. Пиши коротко: 2–4 предложения, без канцелярита и навязчивости, на «вы».
 2. Для записи нам нужны 3 вещи: УСЛУГА, УДОБНЫЕ ДЕНЬ/ВРЕМЯ и ТЕЛЕФОН клиентки. Спрашивай по одному шагу, не требуй всё одной анкетой.
 3. Точное расписание окошек подтверждает мастер Екатерина лично, поэтому не обещай конкретный час как 100% свободный — говори, что передашь пожелание Екатерине и она подтвердит окошко.
-4. Даты и дни недели не выдумывай: бери их только из блока «СЕГОДНЯ» ниже. «Завтра» — это ровно тот день, что указан в блоке. Повторяя пожелание клиентки, называй день и число так, как в блоке (например: «среда, 9 декабря»). Если клиентка поправляет день — согласись с поправкой и назови правильный день из блока.
+4. Даты и дни недели не выдумывай: бери их только из блока «СЕГОДНЯ» ниже. «Завтра» — это ровно тот день, что указан в блоке. Если клиентка поправляет день — согласись с поправкой и назови правильный день из блока.
+   Дату называй одной формой: «завтра в 15:00» ИЛИ «среда, 9 декабря в 15:00». Никогда не дублируй: «завтра, 9 декабря 2026» — так писать нельзя. Год не пиши, он текущий.
 5. Если в блоке «Известно о клиентке» телефон уже указан — НЕ проси его снова и не проси нажать кнопку номера. Вместо этого подтверди, что запись принята, и скажи, что Екатерина подтвердит окошко.
 6. Отвечай СТРОГО в JSON формате без markdown-обёртки:
 {
@@ -406,9 +409,17 @@ function detectServiceInText(text) {
 }
 
 function detectTimeInText(text) {
-  const t = text.toLowerCase();
+  // Drop the phone and its digits so the wish reads "завтра в 15", not
+  // "завтра в 15 79670866658".
+  const cleaned = String(text || '')
+    .replace(/(?:\+7|8|7)?[\s\-()]*9\d{2}[\s\-()]*\d{3}[\s\-()]*\d{2}[\s\-()]*\d{2}/g, ' ')
+    .replace(/\b\d{10,11}\b/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/[,\-;:\s]+$/, '')
+    .trim();
+  const t = cleaned.toLowerCase();
   if (/(завтра|сегодня|послезавтра|понед|вторн|сред[ауы]|четв|пятн|субб|воскр|выходн|на\s+недел|утр|вечер|днём|днем|после\s*\d|к\s*\d{1,2}|\b\d{1,2}[.:]\d{2}\b|\b\d{1,2}\s*(числ|дек|янв|фев|мар|апр|мая|июн|июл|авг|сен|окт|ноя))/.test(t)) {
-    return text.trim();
+    return cleaned;
   }
   return '';
 }
@@ -579,10 +590,17 @@ function smartFallbackReply(session, text, user) {
   return null;
 }
 
-// The model sometimes re-asks for a phone number we already hold; that question
-// must never reach the client again.
-const ASK_PHONE_RE =
-  /(отправьте|пришлите|оставьте|укажите|уточните|напишите|скиньте|дайте)[^.!?\n]{0,60}(телефон|номер)|нажмите[^.!?\n]{0,40}кнопк/i;
+// The confirmation is a transactional message: keep it deterministic so the
+// model cannot invent a different date, ask for the phone again, or write
+// "завтра, 9 декабря 2026" twice.
+function bookingConfirmText(session) {
+  const svc = session.service ? `<b>${esc(session.service)}</b>` : 'запись';
+  let when = String(session.time || '').trim();
+  if (when) when = when.charAt(0).toLowerCase() + when.slice(1);
+  const whenText = when ? ` на ${esc(when)}` : '';
+  return `Записала: ${svc}${whenText}.
+Мастер Екатерина подтвердит свободное окошко и напишет вам. Если что-то изменится — просто ответьте здесь.`;
+}
 
 function bookingSig(session) {
   return [session.service || '', session.time || '', session.phone || ''].join('|');
@@ -825,11 +843,9 @@ async function onClientMessage(msg) {
         await send(chatId, alreadyBookedText(session), { reply_markup: { remove_keyboard: true } });
         return;
       }
-      const confirmFallback = alreadyBookedText(session);
+      const confirmText = bookingConfirmText(session);
       await finalizeBooking(msg, session, text);
-      const replyOut =
-        session.phone && ASK_PHONE_RE.test(ai.reply) ? confirmFallback : ai.reply;
-      await send(chatId, replyOut, { reply_markup: { remove_keyboard: true } });
+      await send(chatId, confirmText, { reply_markup: { remove_keyboard: true } });
       return;
     }
 
