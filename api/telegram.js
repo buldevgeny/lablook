@@ -81,14 +81,59 @@ function nowMoscow() {
   return `${p.day}.${p.month}.${p.year} ${p.hour}:${p.minute}`;
 }
 
+// "вторник, 8 декабря 2026" for offsetDays from today, Moscow time.
+function moscowDayLong(offsetDays) {
+  const raw = new Intl.DateTimeFormat('ru-RU', {
+    timeZone: 'Europe/Moscow',
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  }).format(new Date(Date.now() + (offsetDays || 0) * 86400000));
+  return raw.replace(/\s*г\.?$/, '').replace(/\s+/g, ' ').trim();
+}
+
+function moscowDayShort(offsetDays) {
+  const parts = new Intl.DateTimeFormat('ru-RU', {
+    timeZone: 'Europe/Moscow',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  }).formatToParts(new Date(Date.now() + (offsetDays || 0) * 86400000));
+  const p = Object.fromEntries(parts.map((x) => [x.type, x.value]));
+  return `${p.day}.${p.month}.${p.year}`;
+}
+
+// Dates are computed here, never by the model: "завтра" for an LLM is a coin flip.
+function dateHint() {
+  return [
+    'СЕГОДНЯ (Москва): ' + moscowDayLong(0) + ' (' + moscowDayShort(0) + ').',
+    'ЗАВТРА: ' + moscowDayLong(1) + ' (' + moscowDayShort(1) + ').',
+    'ПОСЛЕЗАВТРА: ' + moscowDayLong(2) + ' (' + moscowDayShort(2) + ').',
+    'Дни недели бери только отсюда. Если клиентка говорит «завтра» — это ' +
+      moscowDayLong(1) + ', а не любой другой день. Никогда не называй день недели, которого нет в этом блоке.',
+  ].join('\n');
+}
+
+// "79670866658" / "8 967 086-66-58" / "9670866658" -> "+7 967 086-66-58".
+function normPhone(raw) {
+  const d = String(raw || '').replace(/\D/g, '');
+  let n = d;
+  if (n.length === 11 && (n[0] === '7' || n[0] === '8')) n = n.slice(1);
+  if (n.length === 10) {
+    return `+7 ${n.slice(0, 3)} ${n.slice(3, 6)}-${n.slice(6, 8)}-${n.slice(8)}`;
+  }
+  return String(raw || '').trim();
+}
+
 function findPhone(text) {
   const s = String(text || '');
   const full = s.match(/(?:\+7|8|7)[\s\-()]*9\d{2}[\s\-()]*\d{3}[\s\-()]*\d{2}[\s\-()]*\d{2}/);
-  if (full) return full[0].trim();
+  if (full) return normPhone(full[0]);
   const any11 = s.match(/(?:\+7|8)[\s\-()]*\d{3}[\s\-()]*\d{3}[\s\-()]*\d{2}[\s\-()]*\d{2}/);
-  if (any11) return any11[0].trim();
+  if (any11) return normPhone(any11[0]);
   const bare = s.match(/\b9\d{2}[\s\-()]*\d{3}[\s\-()]*\d{2}[\s\-()]*\d{2}\b/);
-  return bare ? `+7 ${bare[0].trim()}` : '';
+  return bare ? normPhone(bare[0]) : '';
 }
 
 // ---- Google Apps Script bridge: leads + lightweight per-chat memory ----
@@ -252,7 +297,9 @@ const SYSTEM_PROMPT = `Ты — вежливый, тёплый и лаконич
 1. Пиши коротко: 2–4 предложения, без канцелярита и навязчивости, на «вы».
 2. Для записи нам нужны 3 вещи: УСЛУГА, УДОБНЫЕ ДЕНЬ/ВРЕМЯ и ТЕЛЕФОН клиентки. Спрашивай по одному шагу, не требуй всё одной анкетой.
 3. Точное расписание окошек подтверждает мастер Екатерина лично, поэтому не обещай конкретный час как 100% свободный — говори, что передашь пожелание Екатерине и она подтвердит окошко.
-4. Отвечай СТРОГО в JSON формате без markdown-обёртки:
+4. Даты и дни недели не выдумывай: бери их только из блока «СЕГОДНЯ» ниже. «Завтра» — это ровно тот день, что указан в блоке. Повторяя пожелание клиентки, называй день и число так, как в блоке (например: «среда, 9 декабря»). Если клиентка поправляет день — согласись с поправкой и назови правильный день из блока.
+5. Если в блоке «Известно о клиентке» телефон уже указан — НЕ проси его снова и не проси нажать кнопку номера. Вместо этого подтверди, что запись принята, и скажи, что Екатерина подтвердит окошко.
+6. Отвечай СТРОГО в JSON формате без markdown-обёртки:
 {
   "reply": "текст ответа клиентке (можно использовать теги <b> и <i>)",
   "service": "название выбранной услуги или пустая строка",
@@ -314,7 +361,7 @@ async function askAi(session, userText, userName) {
           temperature: 0.5,
           max_tokens: 450,
           messages: [
-            { role: 'system', content: `${SYSTEM_PROMPT}\n\n${stateHint}` },
+            { role: 'system', content: `${SYSTEM_PROMPT}\n\n${dateHint()}\n\n${stateHint}` },
             ...history,
             { role: 'user', content: userText },
           ],
@@ -532,8 +579,26 @@ function smartFallbackReply(session, text, user) {
   return null;
 }
 
+// The model sometimes re-asks for a phone number we already hold; that question
+// must never reach the client again.
+const ASK_PHONE_RE =
+  /(отправьте|пришлите|оставьте|укажите|уточните|напишите|скиньте|дайте)[^.!?\n]{0,60}(телефон|номер)|нажмите[^.!?\n]{0,40}кнопк/i;
+
+function bookingSig(session) {
+  return [session.service || '', session.time || '', session.phone || ''].join('|');
+}
+
+function alreadyBookedText(session) {
+  const parts = [];
+  if (session.service) parts.push(`<b>${esc(session.service)}</b>`);
+  if (session.time) parts.push(`<b>${esc(session.time)}</b>`);
+  return `Заявка уже принята: ${parts.join(' — ') || 'запись'}.
+Телефон у меня записан, повторно присылать не нужно. Мастер Екатерина подтвердит свободное окошко и напишет вам.`;
+}
+
 async function finalizeBooking(msg, session, extraWish) {
   const chatId = msg.chat.id;
+  const sig = bookingSig(session);
   const svcObj = SERVICES.find((s) => s.name === session.service);
   const serviceName = session.service || 'Консультация / подбор на месте';
   const servicePrice = svcObj ? svcObj.price : '';
@@ -561,9 +626,11 @@ async function finalizeBooking(msg, session, extraWish) {
     }`
   );
 
-  // Clear booking draft but keep history
+  // Clear booking draft but keep history; the signature blocks a duplicate lead
+  // when the client repeats or corrects the same message.
   session.service = '';
   session.time = '';
+  session.lastBooking = sig;
   await saveSession(chatId, session);
 }
 
@@ -753,8 +820,16 @@ async function onClientMessage(msg) {
       session.phone && (phoneInMsg || session.service || session.time || ai.ready_to_book)
     );
     if (hasBookingData) {
+      if (session.lastBooking && session.lastBooking === bookingSig(session)) {
+        await saveSession(chatId, session);
+        await send(chatId, alreadyBookedText(session), { reply_markup: { remove_keyboard: true } });
+        return;
+      }
+      const confirmFallback = alreadyBookedText(session);
       await finalizeBooking(msg, session, text);
-      await send(chatId, ai.reply, { reply_markup: { remove_keyboard: true } });
+      const replyOut =
+        session.phone && ASK_PHONE_RE.test(ai.reply) ? confirmFallback : ai.reply;
+      await send(chatId, replyOut, { reply_markup: { remove_keyboard: true } });
       return;
     }
 
@@ -781,6 +856,11 @@ async function onClientMessage(msg) {
 
   // 2) If we already have phone + (service or time or legacy reply), complete booking immediately
   if (session.phone && (session.service || session.time || picked)) {
+    if (session.lastBooking && session.lastBooking === bookingSig(session)) {
+      await saveSession(chatId, session);
+      await send(chatId, alreadyBookedText(session), { reply_markup: { remove_keyboard: true } });
+      return;
+    }
     await finalizeBooking(msg, session, text);
     await send(
       chatId,
