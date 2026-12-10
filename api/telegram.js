@@ -466,6 +466,17 @@ function composeWish(text) {
     }
   }
 
+  const WORD_HOURS = {
+    один: 1, одну: 1, два: 2, две: 2, три: 3, четыре: 4, пять: 5, шесть: 6,
+    семь: 7, восемь: 8, девять: 9, десять: 10, одиннадцать: 11, двенадцать: 12,
+    тринадцать: 13, четырнадцать: 14, пятнадцать: 15, шестнадцать: 16,
+    семнадцать: 17, восемнадцать: 18, девятнадцать: 19, двадцать: 20,
+    // «к двум», «к семи» — dative forms people actually say
+    часу: 1, двум: 2, трём: 3, трем: 3, четырём: 4, четырем: 4, пяти: 5,
+    шести: 6, семи: 7, восьми: 8, девяти: 9, десяти: 10, одиннадцати: 11,
+    двенадцати: 12,
+  };
+
   let time = '';
   const after = /после\s*(\d{1,2})(?:[:.](\d{2}))?/.exec(t);
   const exact = /(?:^|[^\d])(\d{1,2})[:.](\d{2})(?!\d)(?!\s*[dд])/.exec(t);
@@ -473,6 +484,27 @@ function composeWish(text) {
   if (after) time = `после ${pad2_(+after[1])}:${after[2] || '00'}`;
   else if (exact) time = `${pad2_(+exact[1])}:${exact[2]}`;
   else if (bare) time = `${pad2_(+bare[1])}:00`;
+  else {
+    const numWord = /(?:^|[\s,])(?:в|к|на|около)\s+([а-яё]+)/g;
+    let m;
+    while ((m = numWord.exec(t)) !== null) {
+      const h = WORD_HOURS[m[1]];
+      if (h) {
+        time = `${pad2_(h)}:00`;
+        break;
+      }
+    }
+  }
+
+  // The studio works daytime and evening: "в семь вечера" is 19:00, and a bare
+  // "к двум" means 14:00, not 02:00.
+  if (/^\d{2}:\d{2}$/.test(time)) {
+    const shown = +time.slice(0, 2);
+    let hour = shown;
+    if (/вечера|вечер/.test(t) && hour < 12) hour += 12;
+    else if (!/утр/.test(t) && hour >= 1 && hour <= 8) hour += 12;
+    if (hour !== shown) time = `${pad2_(hour)}${time.slice(2)}`;
+  }
 
   let part = '';
   if (/утр/.test(t)) part = 'утром';
@@ -695,8 +727,14 @@ async function finalizeBooking(msg, session, extraWish) {
   // says something the cleaned wish does not already contain.
   const wishTime = stripPhone(session.time);
   const extra = stripPhone(extraWish);
-  const extraUseful = extra && extra !== wishTime && !wishTime.includes(extra);
-  const wishes = [wishTime, extraUseful ? extra : ''].filter(Boolean).join(' | ');
+  // The message the client just sent is usually the wish itself, so it is added
+  // only when it says something the wish does not already contain.
+  const extraSame =
+    !extra ||
+    extra === wishTime ||
+    composeWish(extra) === wishTime ||
+    (wishTime && extra.toLowerCase().includes(wishTime.toLowerCase()));
+  const wishes = [wishTime, extraSame ? '' : extra].filter(Boolean).join(' | ');
 
   const saved = await saveLead([
     nowMoscow(),
