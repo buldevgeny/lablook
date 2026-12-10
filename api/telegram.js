@@ -420,12 +420,73 @@ function detectServiceInText(text) {
   return null;
 }
 
+function pad2_(n) {
+  return (n < 10 ? '0' : '') + n;
+}
+
+// Pull the wish out of a whole sentence: «Я хочу записаться на субботу на 2Д на
+// 14.00» -> «в субботу в 14:00». Returns '' when nothing date-like is present.
+// NB: JS \b is ASCII-only, so Cyrillic alternatives are anchored with (^|\s).
+function composeWish(text) {
+  const t = stripPhone(text).toLowerCase();
+  let day = '';
+
+  const monthDay = /(^|\s)(\d{1,2})\s*(янв|фев|мар|апр|ма[йя]|июн|июл|авг|сен|окт|ноя|дек)/.exec(t);
+  if (monthDay) {
+    const months = {
+      янв: 'января', фев: 'февраля', мар: 'марта', апр: 'апреля', ма: 'мая',
+      июн: 'июня', июл: 'июля', авг: 'августа', сен: 'сентября', окт: 'октября',
+      ноя: 'ноября', дек: 'декабря',
+    };
+    day = `${+monthDay[2]} ${months[monthDay[3].slice(0, 3)] || monthDay[3]}`;
+  }
+
+  if (!day) {
+    const dayMap = [
+      [/понедельник|(?:^|\s)в\s+пн(?![\p{L}])/u, 'в понедельник'],
+      [/вторник/, 'во вторник'],
+      [/сред[ауы]/, 'в среду'],
+      [/четверг/, 'в четверг'],
+      [/пятниц/, 'в пятницу'],
+      [/суббот/, 'в субботу'],
+      [/воскресен/, 'в воскресенье'],
+      [/послезавтра/, 'послезавтра'],
+      [/завтра/, 'завтра'],
+      [/сегодня/, 'сегодня'],
+    ];
+    for (const [re, val] of dayMap) {
+      if (re.test(t)) {
+        day = val;
+        break;
+      }
+    }
+  }
+
+  let time = '';
+  const after = /после\s*(\d{1,2})(?:[:.](\d{2}))?/.exec(t);
+  const exact = /(?:^|[^\d])(\d{1,2})[:.](\d{2})(?!\d)(?!\s*[dд])/.exec(t);
+  const bare = /(?:^|[\s,])(?:в|к|на|около)\s*(\d{1,2})(?!\d|[:.]\d)/.exec(t);
+  if (after) time = `после ${pad2_(+after[1])}:${after[2] || '00'}`;
+  else if (exact) time = `${pad2_(+exact[1])}:${exact[2]}`;
+  else if (bare) time = `${pad2_(+bare[1])}:00`;
+
+  let part = '';
+  if (/утр/.test(t)) part = 'утром';
+  else if (/вечер/.test(t)) part = 'вечером';
+  else if (/днём|днем/.test(t)) part = 'днём';
+
+  // «в субботу 14:00» reads wrong; «в субботу в 14:00» is how people say it.
+  const clock = time || part;
+  const join = day && clock && !/^после/.test(clock) && !/^(утром|вечером|днём)$/.test(clock) ? `в ${clock}` : clock;
+  return [day, join].filter(Boolean).join(' ');
+}
+
 function detectTimeInText(text) {
   // Drop the phone so the wish reads "завтра в 16:00", not "16 79670866658".
   const cleaned = stripPhone(text);
   const t = cleaned.toLowerCase();
   if (/(завтра|сегодня|послезавтра|понед|вторн|сред[ауы]|четв|пятн|субб|воскр|выходн|на\s+недел|утр|вечер|днём|днем|после\s*\d|к\s*\d{1,2}|\b\d{1,2}[.:]\d{2}\b|\b\d{1,2}\s*(числ|дек|янв|фев|мар|апр|мая|июн|июл|авг|сен|окт|ноя))/.test(t)) {
-    return cleaned;
+    return composeWish(cleaned) || cleaned;
   }
   return '';
 }
@@ -603,7 +664,7 @@ function bookingConfirmText(session) {
   const svc = session.service ? `<b>${esc(session.service)}</b>` : 'запись';
   let when = String(session.time || '').trim();
   if (when) when = when.charAt(0).toLowerCase() + when.slice(1);
-  const whenText = when ? ` на ${esc(when)}` : '';
+  const whenText = when ? ` — ${esc(when)}` : '';
   return `Записала: ${svc}${whenText}.
 Мастер Екатерина подтвердит свободное окошко и напишет вам. Если что-то изменится — просто ответьте здесь.`;
 }
