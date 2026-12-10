@@ -8,6 +8,8 @@
 //   AI_API_KEY          (optional) Groq (gsk_...), OpenAI (sk-...), DeepSeek, or OpenRouter key
 //   AI_BASE_URL         (optional) custom OpenAI-compatible base URL
 //   AI_MODEL            (optional) custom model id
+//   STT_MODEL           (optional) speech-to-text model for voice messages
+//                       (default: whisper-large-v3-turbo on Groq, whisper-1 on OpenAI)
 
 const SERVICES = [
   { id: 'cl', name: 'Классическое наращивание', price: '3 500 ₽', desc: 'одна ресница на одну, естественный эффект, ~1.5–2 часа' },
@@ -664,7 +666,7 @@ async function finalizeBooking(msg, session, extraWish) {
 async function showMenu(chatId) {
   await send(
     chatId,
-    'Здравствуйте! Я помощник студии ресниц и бровей <b>Lablook</b> (мастер Екатерина).\n\n🎁 Первая консультация и подбор эффекта — бесплатно.\n\nМожете выбрать услугу кнопкой ниже или просто написать вопрос в свободной форме — я подскажу по ценам, эффектам, адресу и помогу записаться.',
+    'Здравствуйте! Я помощник студии ресниц и бровей <b>Lablook</b> (мастер Екатерина).\n\n🎁 Первая консультация и подбор эффекта — бесплатно.\n\nМожете выбрать услугу кнопкой ниже, написать вопрос или наговорить голосовым — я расшифрую и подскажу по ценам, эффектам, адресу, а также помогу записаться.',
     { reply_markup: servicesKeyboard() }
   );
 }
@@ -982,7 +984,7 @@ async function onNonText(msg) {
 
   await send(
     chatId,
-    'Я понимаю текстовые сообщения и кнопку отправки номера. Напишите ваш вопрос или выберите услугу через /start'
+    'Понимаю текст, голосовые и кнопку отправки номера. Напишите или наговорите вопрос — или начните заново через /start'
   );
 }
 
@@ -994,7 +996,9 @@ async function onOwnerMessage(msg, where) {
   const rowMatch = replied && /строк[аеу]\s+(\d+)/i.exec(replied);
   const visitCmd =
     /^\/(?:vis|visit|визит)\S*\s+(.+)$/i.exec(text);
-  if (visitCmd) {
+  // A voice reply to a lead card already carries the date — no command needed.
+  const visitArg = visitCmd ? visitCmd[1].trim() : msg._fromVoice && rowMatch ? text : '';
+  if (visitArg) {
     if (!rowMatch) {
       await send(
         back,
@@ -1005,12 +1009,12 @@ async function onOwnerMessage(msg, where) {
     const res = await sheetCall({
       action: 'set_visit',
       row: Number(rowMatch[1]),
-      date: visitCmd[1].trim(),
+      date: visitArg,
     });
     if (res && res.ok) {
       await send(
         back,
-        `✅ Дата визита записана: <b>${esc(res.visit || visitCmd[1])}</b> (строка ${rowMatch[1]}).\nКлиентка получит напоминание накануне в 10:00.`
+        `✅ Дата визита записана: <b>${esc(res.visit || visitArg)}</b> (строка ${rowMatch[1]}).\nКлиентка получит напоминание накануне в 10:00.`
       );
     } else {
       await send(
@@ -1035,21 +1039,159 @@ async function onOwnerMessage(msg, where) {
   }
 }
 
-module.exports = async (req, res) => {
-  if (req.method !== 'POST') return res.status(200).send('ok');
-  if (!TOKEN || !OWNER) return res.status(500).send('not configured');
-  if (SECRET && req.headers['x-telegram-bot-api-secret-token'] !== SECRET) {
-    return res.status(401).send('forbidden');
+// ---- voice messages: transcribed, then handled exactly like typed text ----
+// Groq and OpenAI expose a Whisper endpoint; Google keys go through native
+// Gemini audio understanding, because its OpenAI-compatible layer has no /audio.
+function sttKind() {
+  if (!AI_KEY) return '';
+  if (process.env.AI_BASE_URL) return 'compat';
+  if (AI_KEY.startsWith('gsk_')) return 'groq';
+  if (AI_KEY.startsWith('AIza')) return 'gemini';
+  if (AI_KEY.startsWith('sk-or-')) return ''; // OpenRouter has no audio API
+  return 'openai';
+}
+
+const STT_PROMPT =
+  'Расшифруй аудио дословно на русском языке. Верни только текст расшифровки, без комментариев и пояснений.';
+
+async function transcriptViaWhisper(buf, url, model, mime) {
+  const ext = /mpeg|mp3/.test(mime) ? 'mp3' : /mp4|m4a|aac/.test(mime) ? 'm4a' : 'ogg';
+  const form = new FormData();
+  form.append('file', new Blob([buf], { type: mime }), `voice.${ext}`);
+  form.append('model', model);
+  form.append('language', 'ru');
+  form.append('response_format', 'json');
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${AI_KEY}` },
+    body: form,
+  });
+  const raw = await r.text();
+  if (!r.ok) {
+    console.error('stt error', r.status, raw.slice(0, 200));
+    return { error: `⚠️ Не удалось расшифровать (HTTP ${r.status}). Попробуйте ещё раз или напишите текстом.` };
+  }
+  let data = {};
+  try {
+    data = JSON.parse(raw);
+  } catch (_) {}
+  return { text: String(data.text || '').trim() };
+}
+
+async function transcriptViaGemini(buf, model, mime) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(AI_KEY)}`;
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      contents: [
+        {
+          parts: [
+            { text: STT_PROMPT },
+            { inline_data: { mime_type: mime, data: buf.toString('base64') } },
+          ],
+        },
+      ],
+      generationConfig: { temperature: 0 },
+    }),
+  });
+  const raw = await r.text();
+  if (!r.ok) {
+    console.error('stt gemini error', r.status, raw.slice(0, 200));
+    return { error: `⚠️ Не удалось расшифровать (HTTP ${r.status}). Попробуйте ещё раз или напишите текстом.` };
+  }
+  let data = {};
+  try {
+    data = JSON.parse(raw);
+  } catch (_) {}
+  const parts =
+    (data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts) || [];
+  const text = parts
+    .map((x) => x.text || '')
+    .join(' ')
+    .trim();
+  return { text: text };
+}
+
+async function transcribeVoice(fileId, mimeIn) {
+  const mime = mimeIn || 'audio/ogg';
+  const kind = sttKind();
+  if (!kind) {
+    return {
+      error:
+        '⚠️ Голосовые пока не расшифровываются: нужен ключ Groq (<code>gsk_…</code>), OpenAI (<code>sk-…</code>) или Google (<code>AIza…</code>) в переменной <code>AI_API_KEY</code>. Напишите, пожалуйста, текстом.',
+    };
   }
 
-  try {
-    const u = req.body || {};
-    if (u.callback_query) {
-      await onCallback(u.callback_query);
-    } else if (u.message) {
-      const msg = u.message;
-      const chatId = String(msg.chat.id);
-      const text = msg.text || '';
+  const file = await tg('getFile', { file_id: fileId });
+  const path = file && file.ok && file.result && file.result.file_path;
+  if (!path) {
+    console.error('stt getFile failed', JSON.stringify(file).slice(0, 200));
+    return { error: '⚠️ Не получилось получить голосовое сообщение. Запишите ещё раз или напишите текстом.' };
+  }
+
+  const audio = await fetch(`https://api.telegram.org/file/bot${TOKEN}/${path}`);
+  if (!audio.ok) return { error: '⚠️ Файл голосового не скачался. Попробуйте ещё раз.' };
+  const buf = Buffer.from(await audio.arrayBuffer());
+  // Telegram's getFile refuses anything above 20 MB anyway.
+  if (buf.byteLength > 20 * 1024 * 1024) {
+    return { error: '⚠️ Голосовое слишком длинное. Запишите короче или напишите текстом.' };
+  }
+
+  let res;
+  if (kind === 'gemini') {
+    const models = [process.env.STT_MODEL || 'gemini-2.0-flash', 'gemini-flash-latest', 'gemini-2.5-flash'];
+    for (const m of models) {
+      res = await transcriptViaGemini(buf, m, mime);
+      if (res.text || !/HTTP 4\d\d/.test(res.error || '')) break;
+    }
+  } else if (kind === 'groq') {
+    res = await transcriptViaWhisper(
+      buf,
+      'https://api.groq.com/openai/v1/audio/transcriptions',
+      process.env.STT_MODEL || 'whisper-large-v3-turbo',
+      mime
+    );
+  } else if (kind === 'compat') {
+    res = await transcriptViaWhisper(
+      buf,
+      `${process.env.AI_BASE_URL.replace(/\/$/, '')}/audio/transcriptions`,
+      process.env.STT_MODEL || 'whisper-1',
+      mime
+    );
+  } else {
+    res = await transcriptViaWhisper(
+      buf,
+      'https://api.openai.com/v1/audio/transcriptions',
+      process.env.STT_MODEL || 'whisper-1',
+      mime
+    );
+  }
+
+  const text = String((res && res.text) || '').trim();
+  if (text) return { text: text };
+  if (res && res.error) return { error: res.error };
+  return { error: '⚠️ Не расслышала. Запишите, пожалуйста, ещё раз или напишите текстом.' };
+}
+
+async function dispatchMessage(msg) {
+  const chatId = String(msg.chat.id);
+
+  // A voice note is transcribed first and then travels the same path as text,
+  // so a spoken "2D завтра в 14, 9670866658" becomes a normal lead row.
+  const voice = msg.voice || msg.audio;
+  if (!msg.text && voice) {
+    const tr = await transcribeVoice(voice.file_id, voice.mime_type || 'audio/ogg');
+    if (!tr.text) {
+      await send(chatId, tr.error);
+      return;
+    }
+    msg.text = tr.text;
+    msg._fromVoice = true;
+    await send(chatId, `🎤 <i>«${esc(tr.text)}»</i>`);
+  }
+
+  const text = msg.text || '';
 
       if (/^\/id(@\w+)?$/i.test(text.trim())) {
         await send(chatId, `chat id: <code>${chatId}</code>\ntype: ${msg.chat.type}`);
@@ -1141,6 +1283,21 @@ module.exports = async (req, res) => {
       } else if (GROUP && chatId === GROUP) {
         await onOwnerMessage(msg, chatId);
       }
+}
+
+module.exports = async (req, res) => {
+  if (req.method !== 'POST') return res.status(200).send('ok');
+  if (!TOKEN || !OWNER) return res.status(500).send('not configured');
+  if (SECRET && req.headers['x-telegram-bot-api-secret-token'] !== SECRET) {
+    return res.status(401).send('forbidden');
+  }
+
+  try {
+    const u = req.body || {};
+    if (u.callback_query) {
+      await onCallback(u.callback_query);
+    } else if (u.message) {
+      await dispatchMessage(u.message);
     }
   } catch (e) {
     console.error('bot error', e && e.message);
