@@ -163,13 +163,14 @@ async function sheetCall(payload) {
     });
     const text = await r.text().catch(() => '');
     if (!r.ok) {
-      console.error('sheet status error', r.status, text.slice(0, 120));
-      return null;
+      console.error('sheet status error', r.status, text.slice(0, 160));
+      return { ok: false, error: `HTTP ${r.status}: ${text.slice(0, 120)}` };
     }
     try {
       return JSON.parse(text);
     } catch (_) {
-      return { ok: true, raw: text.slice(0, 120) };
+      console.error('sheet answered non-json', text.slice(0, 160));
+      return { ok: false, error: `ответ не JSON: ${text.slice(0, 120)}` };
     }
   } catch (e) {
     console.error('sheet error', e && e.message);
@@ -183,8 +184,11 @@ async function saveLead(row) {
     return { status: 'no-sheet', row: null };
   }
   const body = await sheetCall({ action: 'lead', row });
-  if (!body || body.ok === false) return { status: 'error', row: null };
-  return { status: 'ok', row: body.row || null };
+  if (!body) return { status: 'error', row: null, error: 'таблица не ответила' };
+  if (body.ok === false) return { status: 'error', row: null, error: body.error || 'отказ таблицы' };
+  // Without a row number the append did not really happen.
+  if (!body.row) return { status: 'error', row: null, error: 'таблица не вернула номер строки' };
+  return { status: 'ok', row: body.row };
 }
 
 async function getSession(chatId) {
@@ -707,8 +711,8 @@ async function finalizeBooking(msg, session, extraWish) {
 
   const sheetNote =
     saved.status === 'ok'
-      ? `Запись в таблицу: строка ${saved.row || '—'}.`
-      : 'ВНИМАНИЕ: в таблицу не записалось, заявка только здесь.';
+      ? `Запись в таблицу: строка ${saved.row}.`
+      : `ВНИМАНИЕ: в таблицу не записалось (${saved.error || 'причина неизвестна'}), заявка только здесь.`;
 
   await notify(
     `<b>Новая заявка</b>\nКлиентка: ${esc(who(msg.from))}\nТелефон: ${esc(session.phone)}\nУслуга: ${esc(serviceName)}${servicePrice ? ` (${esc(servicePrice)})` : ''}\nПожелания: ${esc(wishes || '—')}\nВремя заявки: ${esc(nowMoscow())}\n\nID: ${chatId}\n<i>${sheetNote}</i>\n<i>Ответьте на это сообщение, и ответ уйдёт клиентке.</i>${
@@ -892,7 +896,8 @@ async function onClientMessage(msg) {
   const ai = await askAi(session, text, humanName);
   if (ai && ai.reply) {
     if (ai.service) session.service = ai.service;
-    if (ai.time) session.time = ai.time;
+    // Our own extraction beats the model's phrasing: it cannot invent a weekday.
+    if (!detectedTime && ai.time) session.time = ai.time;
     if (ai.phone && findPhone(ai.phone)) session.phone = findPhone(ai.phone);
 
     // Also inspect AI reply text itself in case the model answered in plain text
